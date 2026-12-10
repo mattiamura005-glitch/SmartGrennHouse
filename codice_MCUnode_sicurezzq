@@ -1,0 +1,384 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <Servo.h>
+
+// --- 1. CREDENZIALI WI-FI (solo reti 2.4 GHz) ---
+#define ssid "Crimson"
+#define password "Crimsone00"
+
+// --- 2. CONFIGURAZIONE MQTT ---
+const char* mqtt_server = "broker.mqttdashboard.com";
+const char* device_code = "serra01"; // Deve coincidere con il file 'credentials'
+
+char mqtt_topic_alarm[50];
+char mqtt_topic_cmd[50];
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// --- Pin Sensore Ultrasuoni ---
+const uint8_t PIN_TRIG = D1;
+const uint8_t PIN_ECHO = D2;
+
+// --- Pin Modulo RFID RC522 ---
+const uint8_t PIN_SS   = D3;
+const uint8_t PIN_RST  = D4;
+
+// --- Pin LED di stato ---
+const uint8_t PIN_LED_ROSSO = D0;
+const uint8_t PIN_LED_VERDE = D8; // Spostato su D8 (GPIO 15)
+
+// --- Pin e Parametri Servomotore Porta ---
+const uint8_t PIN_SERVO = 3;      // Spostato su RX (GPIO 3)
+const int ANGOLO_CHIUSO = 80;     // Evita il fine corsa meccanico a 0°
+const int ANGOLO_APERTO = 180;
+const unsigned long RITARDO_CHIUSURA_MS = 3000; // 3 secondi prima di chiudere e armare
+
+MFRC522 rfid(PIN_SS, PIN_RST);
+Servo portaServo;
+
+// --- 3. UID TAG RFID AUTORIZZATO ---
+const byte UID_AUTORIZZATO[4] = {0x5A, 0xD9, 0x39, 0x14};
+
+// --- Parametri sensore ultrasuoni ---
+const unsigned long TIMEOUT_US   = 15000;
+const unsigned long PERIODO_MS   = 250;
+const float SOGLIA_VARIAZIONE    = 0.20;
+const uint8_t LETTURE_CONFERMA   = 3;
+
+float d0 = -1;
+uint8_t contatore = 0;
+bool accessoAutorizzato = false; // false = ARMATO (LED Rosso), true = SBLOCCATO (LED Verde)
+bool allarmeInviato = false;
+bool chiusuraProgrammata = false;
+unsigned long inizioContoChiusura = 0;
+unsigned long ultimoControlloUltrasuoni = 0;
+
+void aggiornaLed() {
+  if (accessoAutorizzato) {
+    digitalWrite(PIN_LED_ROSSO, LOW);
+    digitalWrite(PIN_LED_VERDE, HIGH);
+  } else {
+    digitalWrite(PIN_LED_ROSSO, HIGH);
+    digitalWrite(PIN_LED_VERDE, LOW);
+  }
+}
+
+void apriPortaEDisarma() {
+  chiusuraProgrammata = false;
+  accessoAutorizzato = true;
+  contatore = 0;
+  allarmeInviato = false;
+  portaServo.write(ANGOLO_APERTO);
+  aggiornaLed();
+}
+
+void avviaChiusuraRitardata() {
+  chiusuraProgrammata = true;
+  inizioContoChiusura = millis();
+  contatore = 0;
+}
+
+void gestisciChiusuraPorta() {
+  if (!chiusuraProgrammata) {
+    return;
+  }
+
+  unsigned long trascorso = millis() - inizioContoChiusura;
+
+  // Lampeggio LED Rosso durante i 3 secondi di conto alla rovescia
+  digitalWrite(PIN_LED_ROSSO, (trascorso / 250) % 2 == 0 ? HIGH : LOW);
+
+  if (trascorso >= RITARDO_CHIUSURA_MS) {
+    chiusuraProgrammata = false;
+    portaServo.write(ANGOLO_CHIUSO);
+    delay(500); // Attende il completamento meccanico della chiusura prima di riattivare il sensore
+
+    accessoAutorizzato = false;
+    contatore = 0;
+    allarmeInviato = false;
+    aggiornaLed();
+    Serial.println(F("[SISTEMA] Porta CHIUSA -> Sistema ARMATO (LED Rosso)."));
+  }
+}
+
+void initRFID() {
+  SPI.begin();
+  rfid.PCD_Init();
+  delay(50);
+  rfid.PCD_AntennaOn();
+  rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
+}
+
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  WiFi.setOutputPower(12.0); // Stabilizza la tensione 3.3V per il lettore RFID
+
+  Serial.println(F("[WIFI] Scansione reti 2.4 GHz disponibili..."));
+  int n = WiFi.scanNetworks();
+  if (n == 0) {
+    Serial.println(F("[WIFI] Nessuna rete trovata! Controlla alimentazione/antenna NodeMCU."));
+  } else {
+    for (int i = 0; i < n; i++) {
+      Serial.print(F("  - "));
+      Serial.print(WiFi.SSID(i));
+      Serial.print(F(" (segnale: "));
+      Serial.print(WiFi.RSSI(i));
+      Serial.print(F(" dBm, canale: "));
+      Serial.print(WiFi.channel(i));
+      Serial.println(F(")"));
+    }
+  }
+
+  Serial.print(F("[WIFI] Connessione a: "));
+  Serial.println(ssid);
+  WiFi.begin(ssid, password);
+
+  int tentativi = 0;
+  while (WiFi.status() != WL_CONNECTED && tentativi < 30) {
+    Serial.print(".");
+    delay(500);
+    tentativi++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(F("\n[WIFI] Connesso!"));
+    Serial.print(F("[WIFI] IP assegnato: "));
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.print(F("\n[WIFI] ERRORE connessione (stato="));
+    Serial.print(WiFi.status());
+    Serial.println(F(")"));
+  }
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message;
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  message.trim();
+  message.toUpperCase();
+
+  Serial.print(F("[MQTT] Comando ricevuto: "));
+  Serial.println(message);
+
+  if (message == "DISARM") {
+    apriPortaEDisarma();
+    Serial.println(F("[SISTEMA] Disarmato da Telegram -> Porta APERTA (LED Verde)."));
+  } else if (message == "ARM") {
+    if (accessoAutorizzato && !chiusuraProgrammata) {
+      avviaChiusuraRitardata();
+      Serial.println(F("[SISTEMA] Comando ARM da Telegram -> Chiusura porta tra 3 secondi..."));
+    }
+  }
+}
+
+void reconnect() {
+  if (WiFi.status() != WL_CONNECTED) {
+    setup_wifi();
+    initRFID();
+  }
+  if (WiFi.status() == WL_CONNECTED && !client.connected()) {
+    Serial.print(F("[MQTT] Connessione a broker.mqttdashboard.com... "));
+    String clientId = String(device_code) + "-" + String(random(0xffff), HEX);
+    if (client.connect(clientId.c_str())) {
+      Serial.println(F("CONNESSO!"));
+      client.subscribe(mqtt_topic_cmd);
+    } else {
+      Serial.print(F("Fallito, rc="));
+      Serial.print(client.state());
+      Serial.println(F(" -> nuovo tentativo al prossimo ciclo"));
+      delay(2000);
+    }
+  }
+}
+
+void controllaRFID() {
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  Serial.print(F("\n[RFID] Tag rilevato - UID: "));
+  bool autorizzato = (rfid.uid.size == 4);
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) Serial.print(F("0"));
+    Serial.print(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) Serial.print(F(" "));
+
+    if (i < 4 && rfid.uid.uidByte[i] != UID_AUTORIZZATO[i]) {
+      autorizzato = false;
+    }
+  }
+  Serial.println();
+
+  if (autorizzato) {
+    if (!accessoAutorizzato && !chiusuraProgrammata) {
+      // 1° passaggio: apre subito la porta e disattiva l'allarme
+      apriPortaEDisarma();
+      Serial.println(F("[RFID] ACCESSO CONSENTITO -> Porta APERTA e allarme disattivato (LED Verde)."));
+    } else if (accessoAutorizzato && !chiusuraProgrammata) {
+      // 2° passaggio: avvia il timer di 3 secondi prima di chiudere e armare
+      avviaChiusuraRitardata();
+      Serial.println(F("[RFID] Tag rilevato -> Chiusura porta e attivazione allarme tra 3 secondi..."));
+    } else {
+      // Se ripassato durante i 3 secondi, annulla la chiusura
+      apriPortaEDisarma();
+      Serial.println(F("[RFID] Chiusura annullata -> Porta resta APERTA."));
+    }
+  } else {
+    Serial.println(F("[RFID] TAG NON AUTORIZZATO! Accesso negato."));
+    for (uint8_t k = 0; k < 3; k++) {
+      digitalWrite(PIN_LED_ROSSO, LOW);
+      delay(100);
+      digitalWrite(PIN_LED_ROSSO, HIGH);
+      delay(100);
+    }
+    aggiornaLed();
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+  delay(800);
+}
+
+float misuraCm() {
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  unsigned long durata = pulseIn(PIN_ECHO, HIGH, TIMEOUT_US);
+  if (durata == 0) return -1;
+  return durata * 0.0343 / 2.0;
+}
+
+float misuraFiltrata() {
+  float v[3];
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < 3; i++) {
+    float d = misuraCm();
+    if (d > 0) v[n++] = d;
+    delay(5);
+  }
+  if (n == 0) return -1;
+  for (uint8_t i = 1; i < n; i++) {
+    float x = v[i]; int8_t j = i - 1;
+    while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+    v[j + 1] = x;
+  }
+  return v[n / 2];
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  sprintf(mqtt_topic_cmd, "serra/%s/cmd", device_code);
+  sprintf(mqtt_topic_alarm, "serra/%s/alarm", device_code);
+
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_LED_ROSSO, OUTPUT);
+  pinMode(PIN_LED_VERDE, OUTPUT);
+
+  // Inizializza il servo in posizione chiusa su RX (GPIO 3)
+  portaServo.attach(PIN_SERVO);
+  portaServo.write(ANGOLO_CHIUSO);
+  delay(400);
+
+  accessoAutorizzato = false;
+  aggiornaLed();
+
+  // 1. Prima avvia il Wi-Fi
+  setup_wifi();
+
+  // 2. Poi esegue il reset hardware (D4) e avvia l'RC522
+  initRFID();
+  Serial.print(F("[RFID] "));
+  rfid.PCD_DumpVersionToSerial();
+
+  client.setServer(mqtt_server, 1883);
+  client.setCallback(callback);
+
+  Serial.println(F("Calibrazione: lascia libera la zona davanti al sensore per 5 s..."));
+  float somma = 0; uint8_t valide = 0;
+  unsigned long inizio = millis();
+  while (millis() - inizio < 5000) {
+    float d = misuraFiltrata();
+    if (d > 0) { somma += d; valide++; }
+    delay(50);
+  }
+  if (valide == 0) {
+    Serial.println(F("ERRORE: nessuna eco HC-SR04 ricevuta. Controlla TRIG, ECHO, VCC e GND."));
+  } else {
+    d0 = somma / valide;
+    Serial.print(F("Distanza di riferimento d0 = "));
+    Serial.print(d0, 1);
+    Serial.println(F(" cm"));
+  }
+  Serial.println(F("Sistema ARMATO (LED Rosso, porta CHIUSA) e pronto."));
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+
+  // Gestione continua RFID e timer di chiusura porta
+  controllaRFID();
+  gestisciChiusuraPorta();
+
+  unsigned long ora = millis();
+  if (ora - ultimoControlloUltrasuoni >= PERIODO_MS) {
+    ultimoControlloUltrasuoni = ora;
+
+    float d = misuraFiltrata();
+
+    if (d > 0 && d0 > 0) {
+      float variazione = fabs(d - d0) / d0;
+      Serial.print(F("distanza: "));
+      Serial.print(d, 1);
+      Serial.print(F(" cm   variazione: "));
+      Serial.print(variazione * 100, 0);
+      Serial.print(F(" %"));
+
+      if (!accessoAutorizzato && !chiusuraProgrammata) {
+        if (variazione > SOGLIA_VARIAZIONE) {
+          if (contatore < 255) contatore++;
+        } else {
+          contatore = 0;
+          allarmeInviato = false;
+        }
+
+        if (contatore >= LETTURE_CONFERMA) {
+          Serial.print(F("  ATTENZIONE! PRESENZA RILEVATA!"));
+          if (!allarmeInviato) {
+            if (client.publish(mqtt_topic_alarm, "1")) {
+              Serial.print(F(" -> Pubblicato '1' su MQTT!"));
+            } else {
+              Serial.print(F(" -> Errore pubblicazione MQTT (non connesso)!"));
+            }
+            allarmeInviato = true;
+          }
+        }
+      } else {
+        contatore = 0;
+        if (chiusuraProgrammata) {
+          Serial.print(F("  [Chiusura porta in corso...]"));
+        } else {
+          Serial.print(F("  [Accesso sbloccato - porta aperta]"));
+        }
+      }
+      Serial.println();
+    }
+  }
+}
